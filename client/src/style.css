@@ -396,6 +396,47 @@ textarea:disabled {
   gap: 15px;
 }
 
+.destination-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.destination-choice {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.destination-choice button {
+  min-height: 34px;
+  border: 1px solid #e0e5dc;
+  border-radius: 7px;
+  color: #687064;
+  background: #f7f8f5;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.destination-choice button.selected {
+  border-color: #9ab6a0;
+  color: var(--accent-dark);
+  background: #eef4ed;
+}
+
+.destination-choice span {
+  color: #838a7e;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.single-destination-field {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .field input[type="text"],
 .field input:not([type]),
 .destination-grid input {
@@ -859,6 +900,16 @@ progress::-moz-progress-bar {
   white-space: nowrap;
 }
 
+a.text-button {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.item-download {
+  flex: 0 0 auto;
+}
+
 .text-button:hover {
   color: var(--accent-dark);
   text-decoration: underline;
@@ -1106,6 +1157,10 @@ progress::-moz-progress-bar {
     grid-template-columns: 1fr;
   }
 
+  .destination-options {
+    grid-template-columns: 1fr;
+  }
+
   .settings-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1215,6 +1270,22 @@ progress::-moz-progress-bar {
   .segmented {
     border-color: #39423b;
     background: #1a201c;
+  }
+
+  .destination-choice button {
+    border-color: #424b43;
+    color: #c3ccc0;
+    background: #1b211d;
+  }
+
+  .destination-choice button.selected {
+    border-color: #647d67;
+    color: #d8eadb;
+    background: #303b33;
+  }
+
+  .destination-choice span {
+    color: #a7b0a4;
   }
 
   .segmented button.selected {

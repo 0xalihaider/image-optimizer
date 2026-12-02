@@ -1,5 +1,5 @@
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseUrlInput } from "./parseUrlInput.js";
@@ -9,7 +9,8 @@ import { sanitizeFolderName } from "./sanitizeFolderName.js";
 const temporaryDirectories: string[] = [];
 
 async function createTemporaryDirectory(): Promise<string> {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "image-optimizer-"));
+  const directory = path.join(process.cwd(), ".test-artifacts", randomUUID());
+  await mkdir(directory, { recursive: true });
   temporaryDirectories.push(directory);
   return directory;
 }

@@ -1,20 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { inspectLocalFile, MAX_LOCAL_FILE_BYTES } from "./localFiles";
+import { inspectLocalFile } from "./localFiles";
+import {
+  batchReducer,
+  clearLegacyItemStorage,
+  createInitialBatchState,
+  getModeInputRows,
+  persistPreferences,
+  type BatchRow,
+  type InputMode,
+  type ItemStatus
+} from "./batchState";
 
 type OutputFormat = "avif" | "webp" | "jpeg" | "png" | "original";
 type FitMode = "inside" | "cover" | "contain";
 type ExistingFolderBehavior = "overwrite" | "merge" | "new";
-type ItemStatus =
-  | "queued"
-  | "downloading"
-  | "processing"
-  | "done"
-  | "failed"
-  | "skipped"
-  | "invalid"
-  | "duplicate";
-
+type DestinationMode = "subfolder" | "direct" | "download";
+type DirectExistingBehavior = "rename" | "overwrite" | "skip";
 interface Settings {
   format: OutputFormat;
   width: string;
@@ -26,21 +28,11 @@ interface Settings {
   filenamePattern: "original" | "numbered";
   filenamePrefix: string;
   existingFolderBehavior: ExistingFolderBehavior;
+  directExisting: DirectExistingBehavior;
+  writeReport: boolean;
 }
 
-interface UrlRow {
-  id: string;
-  value: string;
-  status: ItemStatus;
-  file?: File;
-  size?: number;
-  detail?: string;
-  serverStatus?: ItemStatus;
-  inputBytes?: number;
-  outputBytes?: number;
-  outputPath?: string;
-  error?: string;
-}
+type UrlRow = BatchRow;
 
 interface Summary {
   succeeded: number;
@@ -54,11 +46,13 @@ interface Summary {
 interface PathValidation {
   status: "idle" | "checking" | "valid" | "invalid";
   outputPath?: string;
+  isEmpty?: boolean;
   error?: string;
 }
 
 const SETTINGS_KEY = "image-optimizer.settings";
 const RECENT_PATHS_KEY = "image-optimizer.recent-projects";
+const DESTINATION_MODE_KEY = "image-optimizer.last-destination-mode";
 const EMPTY_SETTINGS: Settings = {
   format: "webp",
   width: "",
@@ -69,9 +63,10 @@ const EMPTY_SETTINGS: Settings = {
   background: "#ffffff",
   filenamePattern: "original",
   filenamePrefix: "",
-  existingFolderBehavior: "merge"
+  existingFolderBehavior: "merge",
+  directExisting: "rename",
+  writeReport: false
 };
-const DEFAULT_URLS = "";
 const UPLOAD_BATCH_SIZE = 2;
 
 function readStorage<T>(key: string, fallback: T): T {
@@ -81,6 +76,52 @@ function readStorage<T>(key: string, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function readSettings(): Settings {
+  const stored = readStorage<Record<string, unknown>>(SETTINGS_KEY, {});
+  return {
+    format: stored.format === "avif"
+      || stored.format === "webp"
+      || stored.format === "jpeg"
+      || stored.format === "png"
+      || stored.format === "original"
+      ? stored.format
+      : EMPTY_SETTINGS.format,
+    width: typeof stored.width === "string" ? stored.width : EMPTY_SETTINGS.width,
+    height: typeof stored.height === "string" ? stored.height : EMPTY_SETTINGS.height,
+    fit: stored.fit === "inside" || stored.fit === "cover" || stored.fit === "contain"
+      ? stored.fit
+      : EMPTY_SETTINGS.fit,
+    quality: typeof stored.quality === "number"
+      && stored.quality >= 1
+      && stored.quality <= 100
+      ? stored.quality
+      : EMPTY_SETTINGS.quality,
+    allowUpscale: typeof stored.allowUpscale === "boolean"
+      ? stored.allowUpscale
+      : EMPTY_SETTINGS.allowUpscale,
+    background: typeof stored.background === "string"
+      ? stored.background
+      : EMPTY_SETTINGS.background,
+    filenamePattern: stored.filenamePattern === "numbered" ? "numbered" : "original",
+    filenamePrefix: typeof stored.filenamePrefix === "string"
+      ? stored.filenamePrefix
+      : EMPTY_SETTINGS.filenamePrefix,
+    existingFolderBehavior: stored.existingFolderBehavior === "overwrite"
+      || stored.existingFolderBehavior === "new"
+      ? stored.existingFolderBehavior
+      : "merge",
+    directExisting: stored.directExisting === "overwrite" || stored.directExisting === "skip"
+      ? stored.directExisting
+      : "rename",
+    writeReport: typeof stored.writeReport === "boolean" ? stored.writeReport : false
+  };
+}
+
+function readDestinationMode(): DestinationMode {
+  const stored = readStorage<unknown>(DESTINATION_MODE_KEY, "subfolder");
+  return stored === "direct" || stored === "download" ? stored : "subfolder";
 }
 
 function parseUrls(value: string): UrlRow[] {
@@ -143,7 +184,29 @@ function formatBytes(bytes: number): string {
   return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unitIndex]}`;
 }
 
-function toSettingsPayload(settings: Settings) {
+function toSettingsPayload(
+  settings: Settings,
+  destinationMode: DestinationMode,
+  projectFolder: string,
+  outputFolderName: string
+) {
+  const destination = destinationMode === "subfolder"
+    ? {
+        mode: "subfolder" as const,
+        projectFolder,
+        outputFolderName,
+        existing: settings.existingFolderBehavior === "new"
+          ? "newNumbered" as const
+          : settings.existingFolderBehavior
+      }
+    : destinationMode === "direct"
+      ? {
+          mode: "direct" as const,
+          projectFolder,
+          existing: settings.directExisting,
+          writeReport: settings.writeReport
+        }
+      : { mode: "download" as const };
   return {
     format: settings.format,
     ...(settings.width ? { width: Number(settings.width) } : {}),
@@ -158,7 +221,7 @@ function toSettingsPayload(settings: Settings) {
           type: "numbered",
           prefix: settings.filenamePrefix.trim()
         },
-    existingFolderBehavior: settings.existingFolderBehavior
+    destination
   };
 }
 
@@ -179,41 +242,94 @@ async function responseError(response: Response): Promise<string> {
   return `Request failed (${response.status}).`;
 }
 
+interface DownloadFileResult {
+  id?: string;
+  name: string;
+  bytes: number;
+}
+
+function parseDownloadFiles(value: unknown): DownloadFileResult[] {
+  const entries = Array.isArray(value)
+    ? value
+    : typeof value === "object" && value !== null && "files" in value && Array.isArray(value.files)
+      ? value.files
+      : [];
+  return entries.flatMap((entry): DownloadFileResult[] => {
+    if (
+      typeof entry !== "object"
+      || entry === null
+      || !("name" in entry)
+      || typeof entry.name !== "string"
+      || (
+        (!("bytes" in entry) || typeof entry.bytes !== "number")
+        && (!("size" in entry) || typeof entry.size !== "number")
+      )
+    ) {
+      return [];
+    }
+    return [{
+      name: entry.name,
+      bytes: "bytes" in entry && typeof entry.bytes === "number"
+        ? entry.bytes
+        : "size" in entry && typeof entry.size === "number"
+          ? entry.size
+          : 0,
+      ...("id" in entry && typeof entry.id === "string" ? { id: entry.id } : {})
+    }];
+  });
+}
+
 export function App() {
   const [connected, setConnected] = useState<boolean | null>(null);
-  const [mode, setMode] = useState<"urls" | "local">("urls");
+  const [batch, dispatch] = useReducer(batchReducer, undefined, () =>
+    createInitialBatchState()
+  );
+  const {
+    mode,
+    urlText,
+    localRows,
+    jobId,
+    jobRows,
+    summary,
+    requestError,
+    submitting
+  } = batch;
+  const running = batch.phase === "running";
   const [projectFolder, setProjectFolder] = useState("");
   const [outputFolderName, setOutputFolderName] = useState("optimized-images");
-  const [settings, setSettings] = useState<Settings>(() =>
-    ({ ...EMPTY_SETTINGS, ...readStorage<Partial<Settings>>(SETTINGS_KEY, {}) })
-  );
+  const [settings, setSettings] = useState<Settings>(readSettings);
+  const [destinationMode, setDestinationMode] = useState<DestinationMode>(readDestinationMode);
   const [recentPaths, setRecentPaths] = useState<string[]>(() =>
     readStorage<string[]>(RECENT_PATHS_KEY, [])
   );
-  const [urlText, setUrlText] = useState(DEFAULT_URLS);
   const rows = useMemo(() => parseUrls(urlText), [urlText]);
-  const [localRows, setLocalRows] = useState<UrlRow[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [pathValidation, setPathValidation] = useState<PathValidation>({ status: "idle" });
   const [pathTouched, setPathTouched] = useState(false);
-  const [running, setRunning] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [jobId, setJobId] = useState<string | null>(null);
-  const [jobRows, setJobRows] = useState<UrlRow[]>([]);
-  const [summary, setSummary] = useState<Summary | null>(null);
-  const [requestError, setRequestError] = useState("");
   const eventSourceRef = useRef<EventSource | null>(null);
   const validationRef = useRef<AbortController | null>(null);
   const cancelRequestedRef = useRef(false);
   const activeJobIdRef = useRef<string | null>(null);
-  const activeModeRef = useRef<"urls" | "local">("urls");
   const lastJobModeRef = useRef<"urls" | "local">("urls");
   const localReportGroupRef = useRef<string | null>(null);
-  activeModeRef.current = mode;
-  const inputRows = mode === "local" ? localRows : rows;
+  const inputRows = getModeInputRows(mode, rows, localRows);
+  const setRequestError = (value: string) => dispatch({ type: "set-request-error", value });
+  const setSubmitting = (value: boolean) => dispatch({ type: "set-submitting", value });
+  const setJobId = (id: string) => dispatch({ type: "set-job-id", id });
+  const setSummary = (summary: Summary) => dispatch({ type: "set-summary", summary });
+  const setJobRows = (
+    value: UrlRow[] | ((previous: UrlRow[]) => UrlRow[])
+  ) => dispatch({
+    type: "set-job-rows",
+    rows: value
+  });
+  const setUrlText = (value: string) => dispatch({ type: "set-url-text", value });
+  const setMode = (value: InputMode) => dispatch({ type: "set-mode", mode: value });
+  const setRunning = (value: boolean) => dispatch({ type: "set-running", value });
 
   useEffect(() => {
+    clearLegacyItemStorage(localStorage);
     const controller = new AbortController();
     fetch("/api/health", { signal: controller.signal })
       .then(async (response) => {
@@ -233,15 +349,16 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-  }, [settings]);
+    persistPreferences(localStorage, settings, recentPaths, destinationMode);
+  }, [settings, recentPaths, destinationMode]);
 
   useEffect(() => {
-    localStorage.setItem(RECENT_PATHS_KEY, JSON.stringify(recentPaths.slice(0, 8)));
-  }, [recentPaths]);
-
-  useEffect(() => {
-    if (!projectFolder.trim() || !outputFolderName.trim()) {
+    if (destinationMode === "download") {
+      validationRef.current?.abort();
+      setPathValidation({ status: "idle" });
+      return;
+    }
+    if (!projectFolder.trim() || (destinationMode === "subfolder" && !outputFolderName.trim())) {
       validationRef.current?.abort();
       setPathValidation({ status: "idle" });
       return;
@@ -256,15 +373,30 @@ export function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           projectFolder,
-          outputFolderName,
-          existingFolderBehavior: settings.existingFolderBehavior
+          ...(destinationMode === "subfolder"
+            ? {
+                outputFolderName,
+                existingFolderBehavior: settings.existingFolderBehavior
+              }
+            : {
+                destination: {
+                  mode: "direct",
+                  projectFolder,
+                  existing: settings.directExisting,
+                  writeReport: settings.writeReport
+                }
+              })
         }),
         signal: controller.signal
       })
         .then(async (response) => {
           if (!response.ok) throw new Error(await responseError(response));
-          const result = await response.json() as { outputPath: string };
-          setPathValidation({ status: "valid", outputPath: result.outputPath });
+          const result = await response.json() as { outputPath: string; isEmpty?: boolean };
+          setPathValidation({
+            status: "valid",
+            outputPath: result.outputPath,
+            ...(result.isEmpty === undefined ? {} : { isEmpty: result.isEmpty })
+          });
           setRecentPaths((previous) => [
             projectFolder,
             ...previous.filter((folder) => folder !== projectFolder)
@@ -283,7 +415,38 @@ export function App() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [projectFolder, outputFolderName, settings.existingFolderBehavior]);
+  }, [
+    destinationMode,
+    projectFolder,
+    outputFolderName,
+    settings.existingFolderBehavior,
+    settings.directExisting,
+    settings.writeReport
+  ]);
+
+  useEffect(() => {
+    if (!summary || !jobId || destinationMode !== "download") return;
+    const controller = new AbortController();
+    void fetch(`/api/jobs/${encodeURIComponent(jobId)}/files`, {
+      signal: controller.signal
+    }).then(async (response) => {
+      if (!response.ok) throw new Error(await responseError(response));
+      const files = parseDownloadFiles(await response.json() as unknown);
+      setJobRows((previous) => previous.map((row) => {
+        const outputBaseName = row.outputPath?.split(/[\\/]+/).at(-1);
+        const file = files.find((candidate) => candidate.id === row.id)
+          ?? files.find((candidate) => candidate.name === outputBaseName);
+        return file
+          ? { ...row, downloadName: file.name, outputBytes: file.bytes }
+          : row;
+      }));
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) {
+        setRequestError(error instanceof Error ? error.message : "Could not load download results.");
+      }
+    });
+    return () => controller.abort();
+  }, [destinationMode, jobId, summary]);
 
   useEffect(() => () => {
     eventSourceRef.current?.close();
@@ -364,12 +527,11 @@ export function App() {
         };
         if (updateFinalSummary) {
           setSummary(nextSummary);
-          setRunning(false);
         }
         finish(nextSummary);
       }
       if (event.type === "cancelled") {
-        if (updateFinalSummary) setRunning(false);
+        if (updateFinalSummary) dispatch({ type: "mark-cancelled" });
       }
       if (event.type === "error" && typeof event.error === "string") {
         setRequestError(event.error);
@@ -408,23 +570,42 @@ export function App() {
     && !settings.filenamePrefix.trim()
     ? "Enter a filename prefix for numbered filenames."
     : "";
+  const destinationValid = destinationMode === "download"
+    || pathValidation.status === "valid";
   const disabledReason = connected === false
     ? "The local server is offline."
-    : pathValidation.status === "checking"
+    : destinationMode !== "download" && pathValidation.status === "checking"
       ? "Waiting for folder validation."
-      : pathValidation.status !== "valid"
+      : !destinationValid
         ? pathValidation.error || "Choose a valid, writable project folder."
         : inputProblem || dimensionProblem || prefixProblem;
   const canGenerate = !running
     && !submitting
     && connected === true
-    && pathValidation.status === "valid"
+    && destinationValid
     && !inputProblem
     && !dimensionProblem
     && !prefixProblem;
 
   function updateSettings(update: Partial<Settings>) {
     setSettings((current) => ({ ...current, ...update }));
+  }
+
+  function startNewBatch() {
+    eventSourceRef.current?.close();
+    eventSourceRef.current = null;
+    activeJobIdRef.current = null;
+    localReportGroupRef.current = null;
+    cancelRequestedRef.current = false;
+    dispatch({ type: "start-new-batch" });
+  }
+
+  function changeDestinationMode(nextMode: DestinationMode) {
+    if (batch.phase === "finished" || batch.phase === "cancelled") {
+      startNewBatch();
+    }
+    setDestinationMode(nextMode);
+    setPathValidation({ status: "idle" });
   }
 
   function changeFormat(format: OutputFormat) {
@@ -448,21 +629,28 @@ export function App() {
       };
     }));
 
-    setLocalRows((previous) => {
-      const available = Math.max(0, 200 - previous.length);
-      const accepted = inspected.slice(0, available);
-      const overflow = inspected.slice(available).map((row) => ({
-        ...row,
-        status: "skipped" as const,
-        detail: "The maximum batch size is 200 files."
-      }));
-      return [...previous, ...accepted, ...overflow];
+    const currentCount = batch.phase === "finished" || batch.phase === "cancelled"
+      ? 0
+      : localRows.length;
+    const available = Math.max(0, 200 - currentCount);
+    const accepted = inspected.slice(0, available);
+    const overflow = inspected.slice(available).map((row) => ({
+      ...row,
+      status: "skipped" as const,
+      detail: "The maximum batch size is 200 files."
+    }));
+    dispatch({ type: "add-local-rows", rows: [...accepted, ...overflow] });
+  }
+
+  function queueLocalFiles(fileList: FileList | File[]) {
+    void addLocalFiles(fileList).catch((error: unknown) => {
+      setRequestError(error instanceof Error ? error.message : "Could not read the selected files.");
     });
   }
 
   function removeRow(rowId: string) {
     if (mode === "local") {
-      setLocalRows((previous) => previous.filter((row) => row.id !== rowId));
+      dispatch({ type: "remove-local-row", id: rowId });
       return;
     }
     const selected = rows.find((row) => row.id === rowId);
@@ -491,25 +679,19 @@ export function App() {
   }
 
   function attachJobEvents(id: string) {
-    setJobId(id);
+    dispatch({ type: "set-job-id", id });
     activeJobIdRef.current = id;
-    setRunning(true);
     setRequestError("");
-    setSummary(null);
     void connectToJob(id).catch(() => undefined);
   }
 
   async function runLocalFiles(items: UrlRow[], allRows: UrlRow[] = items) {
     cancelRequestedRef.current = false;
-    activeModeRef.current = "local";
     lastJobModeRef.current = "local";
     localReportGroupRef.current ??= crypto.randomUUID();
     let rowsForRun = allRows.map((row) => ({ ...row }));
-    setJobRows(rowsForRun);
-    setSummary(null);
+    dispatch({ type: "start-run", mode: "local", rows: rowsForRun });
     setRequestError("");
-    setRunning(true);
-    setSubmitting(true);
 
     try {
       let uploadFolderName = outputFolderName;
@@ -522,8 +704,18 @@ export function App() {
         if (cancelRequestedRef.current) break;
         const batch = filesToRun.slice(offset, offset + UPLOAD_BATCH_SIZE);
         const formData = new FormData();
-        formData.set("projectFolder", projectFolder);
-        formData.set("outputFolderName", uploadFolderName);
+        const settingsPayload = toSettingsPayload(
+          settings,
+          destinationMode,
+          projectFolder,
+          uploadFolderName
+        );
+        if (destinationMode !== "download") {
+          formData.set("projectFolder", projectFolder);
+        }
+        if (destinationMode === "subfolder") {
+          formData.set("outputFolderName", uploadFolderName);
+        }
         formData.set("reportGroupId", localReportGroupRef.current);
         formData.set("itemIds", JSON.stringify(batch.map((row) => row.id)));
         formData.set(
@@ -547,8 +739,15 @@ export function App() {
           }];
         })));
         formData.set("settings", JSON.stringify({
-          ...toSettingsPayload(settings),
-          existingFolderBehavior: behavior
+          ...settingsPayload,
+          ...(destinationMode === "subfolder"
+            ? {
+                destination: {
+                  ...settingsPayload.destination,
+                  existing: behavior === "new" ? "newNumbered" : behavior
+                }
+              }
+            : {})
         }));
         for (const row of batch) {
           formData.append("images", row.file!, row.file!.name);
@@ -588,10 +787,10 @@ export function App() {
         );
 
         const finalPath = pathValidation.outputPath;
-        if (finalPath) {
+        if (destinationMode === "subfolder" && finalPath) {
           uploadFolderName = finalPath.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) ?? uploadFolderName;
         }
-        behavior = "merge";
+        if (destinationMode === "subfolder") behavior = "merge";
       }
 
       if (cancelRequestedRef.current) {
@@ -609,6 +808,9 @@ export function App() {
       ).length;
       const inputBytes = rowsForRun.reduce((sum, row) => sum + (row.inputBytes ?? 0), 0);
       const outputBytes = rowsForRun.reduce((sum, row) => sum + (row.outputBytes ?? 0), 0);
+      if (cancelRequestedRef.current) {
+        dispatch({ type: "mark-cancelled" });
+      }
       setSummary({
         succeeded,
         failed,
@@ -631,16 +833,13 @@ export function App() {
     event.preventDefault();
     if (!canGenerate) return;
     if (mode === "local") {
-      activeModeRef.current = "local";
       lastJobModeRef.current = "local";
       localReportGroupRef.current = crypto.randomUUID();
       await runLocalFiles(localRows);
       return;
     }
-    activeModeRef.current = "urls";
     lastJobModeRef.current = "urls";
     setRequestError("");
-    setSubmitting(true);
     const validRows = rows.filter((row) => row.status === "queued");
     const initialJobRows = validRows.map((row, index) => ({
       ...row,
@@ -650,16 +849,19 @@ export function App() {
       outputBytes: undefined,
       error: undefined
     }));
-    setJobRows(initialJobRows);
+    dispatch({ type: "start-run", mode: "urls", rows: initialJobRows });
 
     try {
       const response = await fetch("/api/jobs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          projectFolder,
-          outputFolderName,
-          settings: toSettingsPayload(settings),
+          settings: toSettingsPayload(
+            settings,
+            destinationMode,
+            projectFolder,
+            outputFolderName
+          ),
           urls: validRows.map((row) => row.value)
         })
       });
@@ -667,6 +869,7 @@ export function App() {
       const result = await response.json() as { jobId: string };
       attachJobEvents(result.jobId);
     } catch (error) {
+      setRunning(false);
       setRequestError(error instanceof Error ? error.message : "Could not create the job.");
     } finally {
       setSubmitting(false);
@@ -695,7 +898,6 @@ export function App() {
     if (lastJobModeRef.current === "local") {
       const failedRows = jobRows.filter((row) => row.serverStatus === "failed" && row.file);
       if (failedRows.length > 0) {
-        localReportGroupRef.current = crypto.randomUUID();
         const selected: UrlRow[] = failedRows.map((row) => ({
           ...row,
           status: "queued" as const,
@@ -710,19 +912,13 @@ export function App() {
       }
     }
     setRequestError("");
-    setSummary(null);
-    setRunning(true);
-    setJobRows((previous) => previous.map((row) =>
-      row.serverStatus === "failed"
-        ? { ...row, serverStatus: "queued", error: undefined }
-        : row
-    ));
+    dispatch({ type: "retry-run" });
     try {
       const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/retry`, {
         method: "POST"
       });
       if (!response.ok) throw new Error(await responseError(response));
-      connectToJob(jobId);
+      await connectToJob(jobId);
     } catch (error) {
       setRunning(false);
       setRequestError(error instanceof Error ? error.message : "Could not retry failed items.");
@@ -746,14 +942,9 @@ export function App() {
   const displayedRows = running || summary
     ? jobRows
     : inputRows;
-  const completeCount = jobRows.filter((row) =>
-    row.status === "skipped"
-    || row.serverStatus === "done"
-    || row.serverStatus === "failed"
-    || row.serverStatus === "skipped"
-  ).length;
-  const progressPercent = jobRows.length
-    ? Math.round((completeCount / jobRows.length) * 100)
+  const completeCount = batch.progress.complete;
+  const progressPercent = batch.progress.total
+    ? Math.round((completeCount / batch.progress.total) * 100)
     : 0;
 
   return (
@@ -807,6 +998,11 @@ export function App() {
                 </button>
               </div>
             </div>
+            {(running || submitting) && (
+              <p className="disabled-reason" role="status">
+                Adding or changing inputs is disabled while this batch is running.
+              </p>
+            )}
 
             {mode === "local" ? (
               <>
@@ -818,7 +1014,7 @@ export function App() {
                   multiple
                   disabled={running || submitting}
                   onChange={(event) => {
-                    if (event.currentTarget.files) void addLocalFiles(event.currentTarget.files);
+                    if (event.currentTarget.files) queueLocalFiles(event.currentTarget.files);
                     event.currentTarget.value = "";
                   }}
                   aria-label="Choose image files"
@@ -850,7 +1046,7 @@ export function App() {
                   onDrop={(event) => {
                     event.preventDefault();
                     setIsDragging(false);
-                    if (!running && !submitting) void addLocalFiles(event.dataTransfer.files);
+                    if (!running && !submitting) queueLocalFiles(event.dataTransfer.files);
                   }}
                 >
                   <span className="drop-icon" aria-hidden="true">↑</span>
@@ -873,6 +1069,7 @@ export function App() {
                   placeholder={"Paste image links, one per line\n\nYou can also paste a JSON array of URLs."}
                   rows={5}
                   spellCheck={false}
+                  autoComplete="off"
                   aria-describedby="url-hint url-validation"
                   disabled={running || submitting}
                 />
@@ -891,83 +1088,158 @@ export function App() {
             <div className="section-heading">
               <div>
                 <p className="step-label">02 / DESTINATION</p>
-                <h2 id="destination-heading">Where should they go?</h2>
+                <h2 id="destination-heading">Where to save</h2>
               </div>
             </div>
-            <div className="destination-grid">
-              <div className="field">
-                <label className="field-label" htmlFor="project-folder">Project folder</label>
-                <input
-                  id="project-folder"
-                  type="text"
-                  value={projectFolder}
-                  onChange={(event) => {
-                    setProjectFolder(event.target.value);
-                    setPathTouched(true);
-                  }}
-                  placeholder="/Users/you/Projects"
-                  list="recent-project-folders"
-                  autoComplete="off"
-                  aria-describedby="project-folder-help"
+            <div className="destination-options" role="group" aria-label="Where to save">
+              <div className="destination-choice">
+                <button
+                  type="button"
+                  aria-pressed={destinationMode === "subfolder"}
+                  className={destinationMode === "subfolder" ? "selected" : ""}
                   disabled={running || submitting}
-                />
-                <datalist id="recent-project-folders">
-                  {recentPaths.map((folder) => <option key={folder} value={folder} />)}
-                </datalist>
-                <span className="field-hint" id="project-folder-help">
-                  Absolute path on this computer
-                </span>
+                  onClick={() => changeDestinationMode("subfolder")}
+                >Project subfolder</button>
+                <span>Save in a named folder under the project path.</span>
               </div>
-              <div className="field">
-                <label className="field-label" htmlFor="output-folder">Output folder name</label>
-                <input
-                  id="output-folder"
-                  type="text"
-                  value={outputFolderName}
-                  onChange={(event) => setOutputFolderName(event.target.value)}
-                  placeholder="optimized-images"
-                  aria-describedby="output-folder-help"
+              <div className="destination-choice">
+                <button
+                  type="button"
+                  aria-pressed={destinationMode === "direct"}
+                  className={destinationMode === "direct" ? "selected" : ""}
                   disabled={running || submitting}
-                />
-                <span className="field-hint" id="output-folder-help">
-                  Invalid characters will be cleaned up
-                </span>
+                  onClick={() => changeDestinationMode("direct")}
+                >Project folder</button>
+                <span>Write files directly into the selected folder.</span>
+              </div>
+              <div className="destination-choice">
+                <button
+                  type="button"
+                  aria-pressed={destinationMode === "download"}
+                  className={destinationMode === "download" ? "selected" : ""}
+                  disabled={running || submitting}
+                  onClick={() => changeDestinationMode("download")}
+                >Download results</button>
+                <span>Download individual files or a ZIP when done.</span>
               </div>
             </div>
-            {pathValidation.status === "valid" && pathValidation.outputPath ? (
-              <div className="resolved-path">
-                <span className="resolved-check" aria-hidden="true">✓</span>
-                <div>
-                  <span className="resolved-label">Files will be saved to</span>
-                  <code>{pathValidation.outputPath}</code>
+            {destinationMode !== "download" && (
+              <>
+                <div className={`destination-grid ${destinationMode === "direct" ? "single-destination-field" : ""}`}>
+                  <div className="field">
+                    <label className="field-label" htmlFor="project-folder">Project folder</label>
+                    <input
+                      id="project-folder"
+                      type="text"
+                      value={projectFolder}
+                      onChange={(event) => {
+                        setProjectFolder(event.target.value);
+                        setPathTouched(true);
+                      }}
+                      placeholder="/Users/you/Projects"
+                      list="recent-project-folders"
+                      autoComplete="off"
+                      aria-describedby="project-folder-help"
+                      disabled={running || submitting}
+                    />
+                    <datalist id="recent-project-folders">
+                      {recentPaths.map((folder) => <option key={folder} value={folder} />)}
+                    </datalist>
+                    <span className="field-hint" id="project-folder-help">
+                      Absolute path on this computer
+                    </span>
+                  </div>
+                  {destinationMode === "subfolder" && (
+                    <div className="field">
+                      <label className="field-label" htmlFor="output-folder">Output folder name</label>
+                      <input
+                        id="output-folder"
+                        type="text"
+                        value={outputFolderName}
+                        onChange={(event) => setOutputFolderName(event.target.value)}
+                        placeholder="optimized-images"
+                        aria-describedby="output-folder-help"
+                        disabled={running || submitting}
+                      />
+                      <span className="field-hint" id="output-folder-help">
+                        Invalid characters will be cleaned up
+                      </span>
+                    </div>
+                  )}
                 </div>
-              </div>
-            ) : (
-              <div className={`path-feedback ${pathValidation.status === "invalid" ? "has-error" : ""}`} role="status">
-                {pathValidation.status === "checking"
-                  ? "Checking folder access…"
-                  : pathValidation.status === "invalid"
-                    ? pathValidation.error
-                    : pathTouched && !projectFolder.trim()
-                      ? "Enter a project folder to check the destination."
-                      : "The final path appears here after the folder is validated."}
-              </div>
+                {pathValidation.status === "valid" && pathValidation.outputPath ? (
+                  <div className="resolved-path">
+                    <span className="resolved-check" aria-hidden="true">✓</span>
+                    <div>
+                      <span className="resolved-label">Files will be saved to</span>
+                      <code>{pathValidation.outputPath}</code>
+                    </div>
+                  </div>
+                ) : (
+                  <div className={`path-feedback ${pathValidation.status === "invalid" ? "has-error" : ""}`} role="status">
+                    {pathValidation.status === "checking"
+                      ? "Checking folder access…"
+                      : pathValidation.status === "invalid"
+                        ? pathValidation.error
+                        : pathTouched && !projectFolder.trim()
+                          ? "Enter a project folder to check the destination."
+                          : "The final path appears here after the folder is validated."}
+                  </div>
+                )}
+                {destinationMode === "subfolder" ? (
+                  <div className="existing-row">
+                    <label className="field-label" htmlFor="existing-behavior">If the folder already exists</label>
+                    <select
+                      id="existing-behavior"
+                      value={settings.existingFolderBehavior}
+                      disabled={running || submitting}
+                      onChange={(event) => updateSettings({
+                        existingFolderBehavior: event.target.value as ExistingFolderBehavior
+                      })}
+                    >
+                      <option value="merge">Add to it — keep existing files</option>
+                      <option value="new">Create a new numbered folder</option>
+                      <option value="overwrite">Overwrite matching files</option>
+                    </select>
+                  </div>
+                ) : (
+                  <>
+                    {pathValidation.status === "valid" && pathValidation.isEmpty === false && (
+                      <p className="disabled-reason" role="status">
+                        This folder is not empty. Review existing-file behavior carefully.
+                      </p>
+                    )}
+                    <div className="existing-row">
+                      <label className="field-label" htmlFor="direct-existing">If a filename already exists</label>
+                      <select
+                        id="direct-existing"
+                        value={settings.directExisting}
+                        disabled={running || submitting}
+                        onChange={(event) => updateSettings({
+                          directExisting: event.target.value as DirectExistingBehavior
+                        })}
+                      >
+                        <option value="rename">Keep both (add a number)</option>
+                        <option value="overwrite">Replace matching file</option>
+                        <option value="skip">Skip this image</option>
+                      </select>
+                    </div>
+                    <label className="check-option upscale-option">
+                      <input
+                        type="checkbox"
+                        checked={settings.writeReport}
+                        disabled={running || submitting}
+                        onChange={(event) => updateSettings({ writeReport: event.target.checked })}
+                      />
+                      <span className="check-copy">
+                        <strong>Write report.json</strong>
+                        <small>Save a report alongside the output files</small>
+                      </span>
+                    </label>
+                  </>
+                )}
+              </>
             )}
-            <div className="existing-row">
-              <label className="field-label" htmlFor="existing-behavior">If the folder already exists</label>
-              <select
-                id="existing-behavior"
-                value={settings.existingFolderBehavior}
-                disabled={running || submitting}
-                onChange={(event) => updateSettings({
-                  existingFolderBehavior: event.target.value as ExistingFolderBehavior
-                })}
-              >
-                <option value="merge">Add to it — keep existing files</option>
-                <option value="new">Create a new numbered folder</option>
-                <option value="overwrite">Overwrite matching files</option>
-              </select>
-            </div>
           </section>
 
           <section className="panel settings-panel" aria-labelledby="settings-heading">
@@ -1124,7 +1396,9 @@ export function App() {
               <p className="run-note">
                 {running
                   ? "You can leave this tab open while your images are processed."
-                  : "Images are fetched and processed locally on your machine."}
+                  : destinationMode === "download"
+                    ? "Results stay in a temporary local folder until downloaded or expired."
+                    : "Images are fetched and processed locally on your machine."}
               </p>
               {disabledReason && !running && (
                 <p className="disabled-reason" role="status">{disabledReason}</p>
@@ -1147,9 +1421,15 @@ export function App() {
           <section className="panel queue-panel" aria-labelledby="queue-heading">
             <div className="section-heading queue-heading">
               <div>
-                <p className="step-label">{running || summary ? "04 / BATCH" : "LINK CHECK"}</p>
+                <p className="step-label">
+                  {running || summary ? "04 / BATCH" : mode === "local" ? "FILE CHECK" : "LINK CHECK"}
+                </p>
                 <h2 id="queue-heading">
-                  {running ? "Working through your batch" : summary ? "Batch results" : "Your image links"}
+                  {running
+                    ? "Working through your batch"
+                    : summary
+                      ? "Batch results"
+                      : mode === "local" ? "Your local images" : "Your image links"}
                 </h2>
               </div>
               {running && <span className="live-label"><span /> LIVE</span>}
@@ -1158,7 +1438,7 @@ export function App() {
             {running && (
               <div className="progress-block">
                 <div className="progress-meta">
-                  <span>{completeCount} of {jobRows.length} complete</span>
+                  <span>{completeCount} of {batch.progress.total} complete</span>
                   <strong>{progressPercent}%</strong>
                 </div>
                 <progress value={progressPercent} max={100} aria-label="Overall batch progress" />
@@ -1183,14 +1463,30 @@ export function App() {
                   </div>
                 </div>
                 <div className="summary-actions">
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    onClick={startNewBatch}
+                  >
+                    New batch
+                  </button>
                   {summary.failed > 0 && (
                     <button className="secondary-button" type="button" onClick={retryFailed}>
                       Retry failed
                     </button>
                   )}
-                  <button className="text-button" type="button" onClick={openOutputFolder}>
-                    Open output folder ↗
-                  </button>
+                  {destinationMode === "download" && summary.succeeded > 0 ? (
+                    <a
+                      className="text-button"
+                      href={`/api/jobs/${encodeURIComponent(jobId ?? "")}/zip`}
+                    >
+                      Download all (ZIP) ↓
+                    </a>
+                  ) : destinationMode !== "download" ? (
+                    <button className="text-button" type="button" onClick={openOutputFolder}>
+                      Open output folder ↗
+                    </button>
+                  ) : null}
                 </div>
               </div>
             )}
@@ -1225,6 +1521,18 @@ export function App() {
                     <span className={`status-badge badge-${status}`}>
                       {status === "queued" ? "Ready" : status}
                     </span>
+                    {destinationMode === "download"
+                      && status === "done"
+                      && row.downloadName
+                      && jobId && (
+                        <a
+                          className="text-button item-download"
+                          href={`/api/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(row.downloadName)}`}
+                          aria-label={`Download ${row.value}`}
+                        >
+                          Download
+                        </a>
+                      )}
                     {!running && !submitting && !summary && (
                       <button
                         type="button"

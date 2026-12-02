@@ -1,6 +1,32 @@
 import { z } from "zod";
 
-export const JobSettingsSchema = z.object({
+const SubfolderDestinationSchema = z.object({
+  mode: z.literal("subfolder"),
+  projectFolder: z.string().trim().min(1).optional(),
+  outputFolderName: z.string().trim().min(1).optional(),
+  existing: z.enum(["overwrite", "merge", "newNumbered"])
+}).strict();
+
+const DirectDestinationSchema = z.object({
+  mode: z.literal("direct"),
+  projectFolder: z.string().trim().min(1).optional(),
+  existing: z.enum(["rename", "overwrite", "skip"]),
+  writeReport: z.boolean()
+}).strict();
+
+const DownloadDestinationSchema = z.object({
+  mode: z.literal("download")
+}).strict();
+
+export const DestinationSchema = z.discriminatedUnion("mode", [
+  SubfolderDestinationSchema,
+  DirectDestinationSchema,
+  DownloadDestinationSchema
+]);
+
+export type Destination = z.infer<typeof DestinationSchema>;
+
+const JobSettingsFieldsSchema = z.object({
   format: z.enum(["avif", "webp", "jpeg", "png", "original"]),
   width: z.number().int().positive().optional(),
   height: z.number().int().positive().optional(),
@@ -15,8 +41,33 @@ export const JobSettingsSchema = z.object({
       prefix: z.string().trim().min(1).max(100)
     }).strict()
   ]),
-  existingFolderBehavior: z.enum(["overwrite", "merge", "new"])
+  destination: DestinationSchema
 }).strict();
+
+export const JobSettingsSchema = z.preprocess((value) => {
+  if (
+    typeof value !== "object"
+    || value === null
+    || Array.isArray(value)
+  ) {
+    return value;
+  }
+  const legacy = value as Record<string, unknown>;
+  const normalized = { ...legacy };
+  if ("destination" in legacy) {
+    delete normalized.existingFolderBehavior;
+    return normalized;
+  }
+  if (!("existingFolderBehavior" in legacy)) {
+    return value;
+  }
+  delete normalized.existingFolderBehavior;
+  normalized.destination = {
+    mode: "subfolder",
+    existing: legacy.existingFolderBehavior === "new" ? "newNumbered" : legacy.existingFolderBehavior
+  };
+  return normalized;
+}, JobSettingsFieldsSchema);
 
 export type JobSettings = z.infer<typeof JobSettingsSchema>;
 

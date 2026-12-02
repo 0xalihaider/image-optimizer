@@ -1,10 +1,13 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import os from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import sharp from "sharp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { JobSettings } from "@image-optimizer/shared";
 import {
+  DOWNLOAD_OUTPUT_ROOT,
+  getDownloadGroupDirectory,
   JobStore,
   registerReportSeedItems,
   type RunJobDependencies
@@ -15,7 +18,8 @@ import { writeImage } from "./write.js";
 const temporaryDirectories: string[] = [];
 
 async function createTemporaryDirectory(): Promise<string> {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "image-job-"));
+  const directory = path.join(process.cwd(), ".test-artifacts", randomUUID());
+  await mkdir(directory, { recursive: true });
   temporaryDirectories.push(directory);
   return directory;
 }
@@ -28,7 +32,7 @@ function settings(): JobSettings {
     allowUpscale: false,
     background: "#ffffff",
     filenamePattern: "original",
-    existingFolderBehavior: "merge"
+    destination: { mode: "subfolder", existing: "merge" }
   };
 }
 
@@ -64,6 +68,10 @@ afterEach(async () => {
 });
 
 describe("JobStore", () => {
+  it("uses the app-owned image-tool directory under the OS temp root", () => {
+    expect(DOWNLOAD_OUTPUT_ROOT).toBe(path.resolve(path.join(tmpdir(), "image-tool")));
+  });
+
   it("runs all items and writes a summary report", async () => {
     const outputDirectory = await createTemporaryDirectory();
     const image = await fixtureImage();
@@ -276,6 +284,240 @@ describe("JobStore", () => {
     expect(job.items[0]?.status).toBe("done");
     expect(download).not.toHaveBeenCalled();
     expect(job.items[0]?.buffer).toBeUndefined();
+  });
+
+  it.each([
+    ["subfolder", "url"],
+    ["subfolder", "local"],
+    ["direct", "url"],
+    ["direct", "local"],
+    ["download", "url"],
+    ["download", "local"]
+  ] as const)("runs %s destinations with %s inputs", async (mode, inputMode) => {
+    const projectFolder = await createTemporaryDirectory();
+    const image = await fixtureImage();
+    const source = inputMode === "url"
+      ? { type: "url" as const, url: "https://example.test/matrix.png" }
+      : { type: "buffer" as const, name: "matrix.png", buffer: image };
+    const destination = mode === "subfolder"
+      ? {
+          mode,
+          projectFolder,
+          outputFolderName: "images",
+          existing: "merge" as const
+        }
+      : mode === "direct"
+        ? {
+          mode,
+          projectFolder,
+          existing: "rename" as const,
+          writeReport: false
+        }
+        : { mode: "download" as const };
+    const store = new JobStore();
+    const job = store.createJob({
+      settings: { ...settings(), destination },
+      projectFolder,
+      outputFolderName: "unused",
+      items: [{ id: `${mode}-${inputMode}`, source }]
+    });
+    const download = vi.fn(async () => image) as RunJobDependencies["download"];
+
+    await store.startJob(
+      job.id,
+      dependencies(path.join(projectFolder, "unused"), download)
+    );
+
+    expect(job.items[0]?.status).toBe("done");
+    expect(job.items[0]?.outputPath).toBeTruthy();
+    expect(download).toHaveBeenCalledTimes(inputMode === "url" ? 1 : 0);
+    expect(path.dirname(job.items[0]!.outputPath!)).toBe(
+      mode === "direct" ? projectFolder : job.outputDirectory
+    );
+    if (mode === "download") {
+      expect(job.outputDirectory.startsWith(DOWNLOAD_OUTPUT_ROOT)).toBe(true);
+      temporaryDirectories.push(job.outputDirectory);
+    }
+    await expect(readFile(job.items[0]!.outputPath!)).resolves.toBeTruthy();
+    if (mode === "subfolder") {
+      await expect(readFile(path.join(job.outputDirectory, "report.json"), "utf8"))
+        .resolves.toContain('"succeeded": 1');
+    } else {
+      await expect(readFile(path.join(job.outputDirectory, "report.json"))).rejects.toMatchObject({
+        code: "ENOENT"
+      });
+    }
+  });
+
+  it.each([
+    ["rename", "done", "image-2.webp"],
+    ["overwrite", "done", "image.webp"],
+    ["skip", "skipped", "image.webp"]
+  ] as const)("applies direct collision behavior %s", async (existing, expectedStatus, expectedName) => {
+    const projectFolder = await createTemporaryDirectory();
+    const outputPath = path.join(projectFolder, "image.webp");
+    await writeFile(outputPath, "existing");
+    const image = await fixtureImage();
+    const store = new JobStore();
+    const job = store.createJob({
+      settings: {
+        ...settings(),
+        destination: {
+          mode: "direct",
+          projectFolder,
+          existing,
+          writeReport: false
+        }
+      },
+      projectFolder,
+      outputFolderName: "",
+      items: [{
+        id: "image",
+        source: { type: "buffer", name: "image.png", buffer: image }
+      }]
+    });
+    await store.startJob(job.id, dependencies(projectFolder, async () => image));
+
+    expect(job.items[0]?.status).toBe(expectedStatus);
+    expect(path.basename(job.items[0]?.outputPath ?? outputPath)).toBe(expectedName);
+    if (existing === "skip") {
+      await expect(readFile(outputPath, "utf8")).resolves.toBe("existing");
+    }
+  });
+
+  it("refuses direct output to a dangerous filesystem directory", async () => {
+    const image = await fixtureImage();
+    const store = new JobStore();
+    const job = store.createJob({
+      settings: {
+        ...settings(),
+        destination: {
+          mode: "direct",
+          projectFolder: path.parse(process.cwd()).root,
+          existing: "rename",
+          writeReport: false
+        }
+      },
+      projectFolder: path.parse(process.cwd()).root,
+      outputFolderName: "",
+      items: [{
+        id: "image",
+        source: { type: "buffer", name: "image.png", buffer: image }
+      }]
+    });
+
+    await expect(store.startJob(job.id)).rejects.toThrow("system or home directory");
+    expect(job.status).toBe("failed");
+  });
+
+  it("writes a unique report for direct output only when explicitly enabled", async () => {
+    const projectFolder = await createTemporaryDirectory();
+    const image = await fixtureImage();
+    const store = new JobStore();
+    const job = store.createJob({
+      settings: {
+        ...settings(),
+        destination: {
+          mode: "direct",
+          projectFolder,
+          existing: "rename",
+          writeReport: true
+        }
+      },
+      projectFolder,
+      outputFolderName: "",
+      items: [{
+        id: "image",
+        source: { type: "buffer", name: "image.png", buffer: image }
+      }]
+    });
+
+    await store.startJob(job.id, dependencies(projectFolder, async () => image));
+
+    expect(job.reportPath).toMatch(/^.*\/report-job-\d+-[a-f0-9-]+\.json$/);
+    await expect(readFile(job.reportPath!, "utf8")).resolves.toContain('"succeeded": 1');
+  });
+
+  it("prunes only terminal jobs after their retention period", () => {
+    const store = new JobStore();
+    const job = store.createJob({
+      settings: settings(),
+      projectFolder: process.cwd(),
+      outputFolderName: "out",
+      items: [{
+        id: "1",
+        source: { type: "url", url: "https://example.test/1.png" }
+      }]
+    });
+    job.status = "completed";
+    job.finishedAt = 100;
+    expect(store.pruneExpired(50, 149)).toEqual([]);
+    expect(store.pruneExpired(50, 150)).toEqual([job]);
+    expect(() => store.getJob(job.id)).toThrow("was not found");
+  });
+
+  it("retains grouped download child jobs together until group TTL expires", () => {
+    const store = new JobStore();
+    const makeGroupedJob = (id: string) => store.createJob({
+      reportGroupId: "group-retention-check",
+      settings: {
+        ...settings(),
+        destination: { mode: "download" }
+      },
+      projectFolder: DOWNLOAD_OUTPUT_ROOT,
+      outputFolderName: "unused",
+      items: [{
+        id,
+        source: { type: "url", url: `https://example.test/${id}.png` }
+      }]
+    });
+    const first = makeGroupedJob("first");
+    const second = makeGroupedJob("second");
+    first.status = "completed";
+    first.finishedAt = 100;
+    second.status = "completed";
+    second.finishedAt = 200;
+
+    expect(store.pruneExpired(50, 249)).toEqual([]);
+    expect(store.pruneExpired(50, 250)).toEqual([first, second]);
+  });
+
+  it("shares one managed directory across URL/local children in a download group", async () => {
+    const outputDirectory = await createTemporaryDirectory();
+    const image = await fixtureImage();
+    const store = new JobStore();
+    const groupId = "batch-shared-directory";
+    const first = store.createJob({
+      reportGroupId: groupId,
+      settings: { ...settings(), destination: { mode: "download" } },
+      projectFolder: DOWNLOAD_OUTPUT_ROOT,
+      outputFolderName: "unused",
+      items: [{
+        id: "url-item",
+        source: { type: "url", url: "https://example.test/url-image.png" }
+      }]
+    });
+    const second = store.createJob({
+      reportGroupId: groupId,
+      reportGroupFinal: true,
+      settings: { ...settings(), destination: { mode: "download" } },
+      projectFolder: DOWNLOAD_OUTPUT_ROOT,
+      outputFolderName: "unused",
+      items: [{
+        id: "local-item",
+        source: { type: "buffer", name: "local-image.png", buffer: image }
+      }]
+    });
+    const deps = dependencies(outputDirectory, async () => image);
+    await store.startJob(first.id, deps);
+    await store.startJob(second.id, deps);
+
+    expect(first.outputDirectory).toBe(second.outputDirectory);
+    expect(first.outputDirectory).toBe(getDownloadGroupDirectory(groupId));
+    expect(first.items[0]?.outputPath).not.toBe(second.items[0]?.outputPath);
+    await expect(readFile(first.items[0]!.outputPath!)).resolves.toBeTruthy();
+    await expect(readFile(second.items[0]!.outputPath!)).resolves.toBeTruthy();
+    temporaryDirectories.push(first.outputDirectory);
   });
 
   it("combines small local upload batches into one report.json", async () => {

@@ -36,15 +36,18 @@ export async function writeImage(
   format: EncodedImageFormat,
   filenamePattern: JobSettings["filenamePattern"],
   sequenceNumber = 1,
-  overwrite = false
-): Promise<{ fileName: string; outputPath: string }> {
+  conflictBehavior: boolean | "rename" | "overwrite" | "skip" = "rename"
+): Promise<{ fileName: string; outputPath: string; skipped?: boolean }> {
   if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber < 1) {
     throw new Error("Sequence number must be a positive safe integer.");
   }
 
+  const behavior = typeof conflictBehavior === "boolean"
+    ? conflictBehavior ? "overwrite" : "rename"
+    : conflictBehavior;
   const baseName = getBaseName(inputName, filenamePattern, sequenceNumber);
   const extension = EXTENSIONS[format];
-  if (overwrite) {
+  if (behavior === "overwrite") {
     const fileName = `${baseName.slice(0, 255 - extension.length).replace(/[. -]+$/g, "")}${extension}`;
     if (fileName === extension) {
       throw new Error("Filename is too long to create a safe output name.");
@@ -87,6 +90,37 @@ export async function writeImage(
           throw cleanupError;
         }
       });
+      throw error;
+    }
+  }
+
+  if (behavior === "skip") {
+    const fileName = `${baseName.slice(0, 255 - extension.length).replace(/[. -]+$/g, "")}${extension}`;
+    if (fileName === extension) {
+      throw new Error("Filename is too long to create a safe output name.");
+    }
+    const outputPath = path.join(outputDir, fileName);
+    let fileHandle;
+    try {
+      fileHandle = await open(outputPath, "wx");
+    } catch (error) {
+      if (
+        typeof error === "object"
+        && error !== null
+        && "code" in error
+        && error.code === "EEXIST"
+      ) {
+        return { fileName, outputPath, skipped: true };
+      }
+      throw error;
+    }
+    try {
+      await fileHandle.writeFile(data);
+      await fileHandle.close();
+      return { fileName, outputPath };
+    } catch (error) {
+      await fileHandle.close();
+      await unlink(outputPath);
       throw error;
     }
   }

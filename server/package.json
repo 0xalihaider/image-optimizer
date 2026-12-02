@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@image-optimizer/shared": "1.0.0",
+    "archiver": "^8.0.0",
     "express": "^5.1.0",
     "multer": "^2.0.2",
     "p-limit": "^6.2.0",
@@ -17,13 +18,14 @@
     "undici": "^7.10.0"
   },
   "devDependencies": {
+    "@types/archiver": "^8.0.0",
     "@types/express": "^5.0.3",
     "@types/multer": "^2.0.0",
     "@types/node": "^22.15.30",
+    "@types/supertest": "^6.0.3",
+    "supertest": "^7.1.4",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",
-    "vitest": "^3.2.4",
-    "supertest": "^7.1.4",
-    "@types/supertest": "^6.0.3"
+    "vitest": "^3.2.4"
   }
 }

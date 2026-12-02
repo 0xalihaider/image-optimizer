@@ -1,5 +1,5 @@
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
@@ -10,7 +10,8 @@ import { writeImage } from "./write.js";
 const temporaryDirectories: string[] = [];
 
 async function createTemporaryDirectory(): Promise<string> {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "image-processing-"));
+  const directory = path.join(process.cwd(), ".test-artifacts", randomUUID());
+  await mkdir(directory, { recursive: true });
   temporaryDirectories.push(directory);
   return directory;
 }
@@ -23,7 +24,7 @@ function settings(overrides: Partial<JobSettings> = {}): JobSettings {
     allowUpscale: false,
     background: "#ffffff",
     filenamePattern: "original",
-    existingFolderBehavior: "merge",
+    destination: { mode: "subfolder", existing: "merge" },
     ...overrides
   };
 }

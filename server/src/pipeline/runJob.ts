@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
-import { randomUUID } from "node:crypto";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { homedir, tmpdir } from "node:os";
+import { mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import pLimit from "p-limit";
 import {
@@ -70,6 +71,15 @@ export type JobEvent = JobItemEvent | JobSummaryEvent | JobCancelledEvent;
 
 export type JobStatus = "queued" | "running" | "completed" | "cancelled" | "failed";
 
+export const DOWNLOAD_OUTPUT_ROOT = path.resolve(
+  path.join(tmpdir(), "image-tool")
+);
+
+export function getDownloadGroupDirectory(reportGroupId: string): string {
+  const groupKey = createHash("sha256").update(reportGroupId).digest("hex");
+  return path.join(DOWNLOAD_OUTPUT_ROOT, `group-${groupKey}`);
+}
+
 export interface JobRecord {
   id: string;
   reportGroupId?: string;
@@ -79,9 +89,12 @@ export interface JobRecord {
   projectFolder: string;
   outputFolderName: string;
   outputDirectory: string;
+  reportPath?: string;
   status: JobStatus;
   events: EventEmitter;
   controller: AbortController;
+  createdAt: number;
+  finishedAt?: number;
   completion?: Promise<JobRecord>;
   error?: string;
 }
@@ -136,6 +149,7 @@ const groupedReports = new Map<string, Map<string, {
   warnings: string[];
   error: string | null;
 }>>();
+const groupedReportUpdatedAt = new Map<string, number>();
 
 export function registerReportSeedItems(
   reportGroupId: string,
@@ -157,6 +171,16 @@ export function registerReportSeedItems(
       warnings: item.warnings ?? [],
       error: item.error ?? null
     });
+  }
+  groupedReportUpdatedAt.set(reportGroupId, Date.now());
+}
+
+export function pruneGroupedReports(ttlMs: number, now = Date.now()): void {
+  for (const [reportGroupId, updatedAt] of groupedReportUpdatedAt) {
+    if (now - updatedAt >= ttlMs) {
+      groupedReportUpdatedAt.delete(reportGroupId);
+      groupedReports.delete(reportGroupId);
+    }
   }
 }
 
@@ -212,7 +236,52 @@ function makeSummary(job: JobRecord): JobSummaryEvent {
   };
 }
 
+function isWithinOrEqual(candidate: string, parent: string): boolean {
+  const relative = path.relative(parent, candidate);
+  return relative === "" || (
+    relative !== ".."
+    && !relative.startsWith(`..${path.sep}`)
+    && !path.isAbsolute(relative)
+  );
+}
+
+export async function assertSafeDirectDirectory(directory: string): Promise<string> {
+  const canonicalDirectory = await realpath(directory);
+  const filesystemRoot = path.parse(canonicalDirectory).root;
+  const systemDirectories = process.platform === "win32"
+    ? [
+      process.env.SystemRoot ?? "C:\\Windows",
+      process.env.ProgramFiles ?? "C:\\Program Files",
+      process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)"
+    ]
+    : ["/bin", "/boot", "/dev", "/etc", "/lib", "/proc", "/root", "/run", "/sbin", "/sys", "/usr", "/var"];
+  const protectedDirectories = systemDirectories;
+  if (
+    canonicalDirectory === filesystemRoot
+    || canonicalDirectory === path.resolve(homedir())
+    || (process.platform !== "win32" && ["/home", "/Users"].includes(canonicalDirectory))
+    || protectedDirectories.some((directory) => {
+    const resolved = path.resolve(directory);
+    return isWithinOrEqual(canonicalDirectory, resolved);
+    })
+  ) {
+    throw new Error("Direct output is not allowed in a system or home directory.");
+  }
+  return canonicalDirectory;
+}
+
 async function writeReport(job: JobRecord): Promise<void> {
+  const destination = job.settings.destination;
+  if (
+    destination.mode === "download"
+    || (destination.mode === "direct" && !destination.writeReport)
+  ) {
+    if (job.reportGroupId && (job.reportGroupFinal || job.status === "cancelled")) {
+      groupedReports.delete(job.reportGroupId);
+      groupedReportUpdatedAt.delete(job.reportGroupId);
+    }
+    return;
+  }
   const currentItems = job.items.map((item) => ({
     id: item.id,
     input: item.source,
@@ -233,6 +302,7 @@ async function writeReport(job: JobRecord): Promise<void> {
     for (const item of currentItems) {
       groupedItems.set(item.id, item);
     }
+    groupedReportUpdatedAt.set(job.reportGroupId, Date.now());
     items = [...groupedItems.values()];
   }
   const processedItems = items.filter((item) => item.status !== "skipped");
@@ -262,7 +332,13 @@ async function writeReport(job: JobRecord): Promise<void> {
         : Math.round(((inputBytes - outputBytes) / inputBytes) * 100)
     }
   };
-  const reportPath = path.join(job.outputDirectory, "report.json");
+  const reportPath = path.join(
+    job.outputDirectory,
+    destination.mode === "direct"
+      ? `report-${job.id}-${randomUUID()}.json`
+      : "report.json"
+  );
+  job.reportPath = reportPath;
   const temporaryPath = path.join(
     job.outputDirectory,
     `.report-${job.id}-${randomUUID()}.tmp`
@@ -274,6 +350,7 @@ async function writeReport(job: JobRecord): Promise<void> {
     await rename(temporaryPath, reportPath);
     if (job.reportGroupId && (job.reportGroupFinal || job.status === "cancelled")) {
       groupedReports.delete(job.reportGroupId);
+      groupedReportUpdatedAt.delete(job.reportGroupId);
     }
   } catch (error) {
     await rm(temporaryPath, { force: true });
@@ -304,15 +381,23 @@ export async function runJob(
   }
   job.status = "running";
   job.error = undefined;
+  job.finishedAt = undefined;
   job.controller = new AbortController();
 
   try {
-    const resolvedOutputDirectory = await dependencies.resolveOutputDir(
-      job.projectFolder,
-      job.outputFolderName,
-      job.settings.existingFolderBehavior
-    );
-    job.outputDirectory = resolvedOutputDirectory;
+    const destination = job.settings.destination;
+    const outputDirectory = destination.mode === "subfolder"
+      ? await dependencies.resolveOutputDir(
+        job.projectFolder,
+        job.outputFolderName,
+        destination.existing === "newNumbered" ? "new" : destination.existing
+      )
+      : destination.mode === "direct"
+        ? await assertSafeDirectDirectory(job.projectFolder)
+        : job.reportGroupId
+          ? getDownloadGroupDirectory(job.reportGroupId)
+          : path.join(DOWNLOAD_OUTPUT_ROOT, randomUUID());
+    job.outputDirectory = outputDirectory;
     await mkdir(job.outputDirectory, { recursive: true });
 
     const downloadLimit = pLimit(4);
@@ -387,6 +472,11 @@ export async function runJob(
         const outputName = inputSource.type === "url"
           ? new URL(inputSource.url!).pathname
           : inputSource.name!;
+        const conflictBehavior = destination.mode === "direct"
+          ? destination.existing
+          : destination.mode === "subfolder"
+            ? destination.existing === "overwrite" ? "overwrite" : "rename"
+            : "rename";
         const written = await dependencies.write(
           job.outputDirectory,
           outputName,
@@ -394,9 +484,15 @@ export async function runJob(
           encodedFormat(processed.info.format),
           job.settings.filenamePattern,
           job.items.indexOf(item) + 1,
-          job.settings.existingFolderBehavior === "overwrite"
+          conflictBehavior
         );
 
+        if (written.skipped) {
+          item.error = "A file with this name already exists.";
+          setStatus(job, item, "skipped");
+          releaseBuffer(item);
+          return;
+        }
         item.outputBytes = processed.info.bytes;
         item.outputPath = written.outputPath;
         item.warnings = processed.warnings;
@@ -428,6 +524,7 @@ export async function runJob(
     }
 
     await writeReport(job);
+    job.finishedAt = Date.now();
     const summary = makeSummary(job);
     job.events.emit("event", summary);
     job.events.emit("summary", summary);
@@ -435,6 +532,11 @@ export async function runJob(
   } catch (error) {
     job.status = "failed";
     job.error = getErrorMessage(error);
+    job.finishedAt = Date.now();
+    if (job.reportGroupId && job.reportGroupFinal) {
+      groupedReports.delete(job.reportGroupId);
+      groupedReportUpdatedAt.delete(job.reportGroupId);
+    }
     throw error;
   }
 }
@@ -484,7 +586,8 @@ export class JobStore {
       outputDirectory: "",
       status: "queued",
       events: new EventEmitter(),
-      controller: new AbortController()
+      controller: new AbortController(),
+      createdAt: Date.now()
     };
     jobInputById.set(
       job,
@@ -505,6 +608,62 @@ export class JobStore {
       throw new Error(`Job ${id} was not found.`);
     }
     return job;
+  }
+
+  listJobs(): JobRecord[] {
+    return [...this.jobs.values()];
+  }
+
+  deleteJob(id: string): JobRecord {
+    const job = this.getJob(id);
+    if (job.status === "running") {
+      throw new Error(`Job ${id} is still running.`);
+    }
+    this.jobs.delete(id);
+    return job;
+  }
+
+  pruneExpired(ttlMs: number, now = Date.now()): JobRecord[] {
+    const expired: JobRecord[] = [];
+    const grouped = new Map<string, JobRecord[]>();
+    for (const job of this.jobs.values()) {
+      if (job.reportGroupId) {
+        const groupJobs = grouped.get(job.reportGroupId) ?? [];
+        groupJobs.push(job);
+        grouped.set(job.reportGroupId, groupJobs);
+      }
+    }
+
+    for (const [id, job] of this.jobs) {
+      if (job.reportGroupId) {
+        continue;
+      }
+      const completedAt = job.finishedAt;
+      if (
+        job.status !== "running"
+        && completedAt !== undefined
+        && now - completedAt >= ttlMs
+      ) {
+        this.jobs.delete(id);
+        expired.push(job);
+      }
+    }
+
+    for (const [groupId, groupJobs] of grouped) {
+      if (groupJobs.some((job) => job.status === "running" || job.finishedAt === undefined)) {
+        continue;
+      }
+      const lastFinishedAt = Math.max(...groupJobs.map((job) => job.finishedAt!));
+      if (now - lastFinishedAt < ttlMs) {
+        continue;
+      }
+      for (const job of groupJobs) {
+        this.jobs.delete(job.id);
+        expired.push(job);
+      }
+      grouped.delete(groupId);
+    }
+    return expired;
   }
 
   startJob(

@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { access, open, realpath, stat, unlink } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { access, lstat, open, readdir, realpath, rm, rmdir, stat, unlink } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { ZipArchive } from "archiver";
 import express, {
   type ErrorRequestHandler,
   type Request,
@@ -9,11 +13,17 @@ import express, {
 } from "express";
 import multer, { type StorageEngine } from "multer";
 import {
+  DestinationSchema,
   JobSettingsSchema,
+  type Destination,
   type JobSettings
 } from "@image-optimizer/shared";
 import {
+  assertSafeDirectDirectory,
+  DOWNLOAD_OUTPUT_ROOT,
+  getDownloadGroupDirectory,
   JobStore,
+  pruneGroupedReports,
   registerReportSeedItems,
   type JobRecord,
   type ReportSeedItem,
@@ -27,6 +37,12 @@ const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 const MAX_ITEMS = 200;
 const MAX_ACTIVE_JOBS = 1;
+const JOB_TTL_MS = 30 * 60 * 1000;
+const DOWNLOAD_ROOT_STARTUP_CLEANUP = cleanupManagedDownloadRoot();
+void DOWNLOAD_ROOT_STARTUP_CLEANUP.catch((error: unknown) => {
+  console.error("Unable to clean the managed download directory at startup:", error);
+});
+let exitCleanupRegistered = false;
 
 interface UploadRequest extends Request {
   apiUploadBytes?: number;
@@ -38,6 +54,8 @@ interface AppOptions {
   openDirectory?: (directory: string) => Promise<void>;
   startJob?: (store: JobStore, jobId: string) => Promise<unknown>;
   retryJob?: (store: JobStore, jobId: string) => Promise<unknown>;
+  jobTtlMs?: number;
+  cleanupIntervalMs?: number;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -46,6 +64,83 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function sendError(response: Response, status: number, error: string): void {
   response.status(status).json({ error });
+}
+
+async function cleanupManagedDownloadRoot(): Promise<void> {
+  const expectedRoot = path.resolve(path.join(tmpdir(), "image-tool"));
+  if (path.resolve(DOWNLOAD_OUTPUT_ROOT) !== expectedRoot) {
+    throw new Error("Managed download cleanup root does not match the application temp root.");
+  }
+  await rm(expectedRoot, { recursive: true, force: true });
+}
+
+function registerExitCleanup(): void {
+  if (!exitCleanupRegistered) {
+    exitCleanupRegistered = true;
+    process.once("exit", () => {
+      const expectedRoot = path.resolve(path.join(tmpdir(), "image-tool"));
+      if (path.resolve(DOWNLOAD_OUTPUT_ROOT) === expectedRoot) {
+        rmSync(expectedRoot, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+function scheduleJobCleanup(
+  store: JobStore,
+  ttlMs = JOB_TTL_MS,
+  intervalMs = 60 * 1000
+): void {
+  const timer = setInterval(() => {
+    pruneGroupedReports(ttlMs);
+    const expiredJobs = store.pruneExpired(ttlMs);
+    const expiredDownloadDirectories = new Set(
+      expiredJobs.flatMap((job) =>
+        job.settings.destination.mode === "download" && job.outputDirectory
+          ? [job.outputDirectory]
+          : []
+      )
+    );
+    for (const directory of expiredDownloadDirectories) {
+      const directoryJobs = expiredJobs.filter((job) =>
+        job.outputDirectory === directory
+      );
+      void cleanupDownloadOutput(directory, directoryJobs).catch((error: unknown) => {
+        console.error(`Unable to clean expired download directory ${directory}:`, error);
+      });
+    }
+  }, intervalMs);
+  timer.unref();
+}
+
+async function cleanupDownloadOutput(outputDirectory: string, jobs: JobRecord[]): Promise<void> {
+  const [canonicalRoot, canonicalOutput] = await Promise.all([
+    realpath(DOWNLOAD_OUTPUT_ROOT).catch(() => ""),
+    realpath(outputDirectory).catch(() => "")
+  ]);
+  if (!canonicalRoot || !canonicalOutput || !isPathInside(canonicalOutput, canonicalRoot)) {
+    return;
+  }
+  for (const job of jobs) {
+    for (const item of job.items) {
+      if (!item.outputPath) continue;
+      const filePath = path.resolve(item.outputPath);
+      if (path.dirname(filePath) !== canonicalOutput) continue;
+      const canonicalFile = await realpath(filePath).catch(() => "");
+      if (canonicalFile && path.dirname(canonicalFile) === canonicalOutput) {
+        await unlink(canonicalFile).catch((error: unknown) => {
+          if (!isRecord(error) || error.code !== "ENOENT") throw error;
+        });
+      }
+    }
+  }
+  try {
+    await rmdir(canonicalOutput);
+  } catch (error) {
+    if (!isRecord(error) || (error.code !== "ENOENT" && error.code !== "ENOTEMPTY")) {
+      throw error;
+    }
+  }
 }
 
 function createLimitedMemoryStorage(): StorageEngine {
@@ -173,16 +268,27 @@ function validateCommonFields(body: Record<string, unknown>): {
   outputFolderName: string;
 } {
   const settings = parseSettings(body.settings);
-  if (typeof body.projectFolder !== "string" || !body.projectFolder.trim()) {
+  const destination = settings.destination;
+  const projectFolder = destination.mode === "download"
+    ? DOWNLOAD_OUTPUT_ROOT
+    : destination.projectFolder
+      ?? (typeof body.projectFolder === "string" ? body.projectFolder : undefined);
+  if (!projectFolder?.trim()) {
     throw new Error("projectFolder is required.");
   }
-  if (typeof body.outputFolderName !== "string" || !body.outputFolderName.trim()) {
+  const outputFolderName = destination.mode === "subfolder"
+    ? destination.outputFolderName
+      ?? (typeof body.outputFolderName === "string" ? body.outputFolderName : undefined)
+    : destination.mode === "download" ? randomUUID() : "";
+  if (destination.mode === "subfolder" && !outputFolderName?.trim()) {
     throw new Error("outputFolderName is required.");
   }
   return {
     settings,
-    projectFolder: body.projectFolder,
-    outputFolderName: sanitizeFolderName(body.outputFolderName)
+    projectFolder,
+    outputFolderName: destination.mode === "subfolder"
+      ? sanitizeFolderName(outputFolderName!)
+      : outputFolderName ?? ""
   };
 }
 
@@ -268,7 +374,16 @@ function getReportSeedItems(value: unknown): ReportSeedItem[] {
       || !item.input.trim()
       || (item.status !== "done" && item.status !== "failed" && item.status !== "skipped")
       || (item.error !== undefined && typeof item.error !== "string")
-      || (item.outputFile !== undefined && typeof item.outputFile !== "string")
+      || (
+        item.outputFile !== undefined
+        && (
+          typeof item.outputFile !== "string"
+          || item.outputFile === "."
+          || item.outputFile === ".."
+          || item.outputFile !== path.basename(item.outputFile)
+          || item.outputFile.includes("\\")
+        )
+      )
       || (
         item.warnings !== undefined
         && (!Array.isArray(item.warnings) || item.warnings.some((warning) => typeof warning !== "string"))
@@ -330,11 +445,160 @@ function ensureKnownJobOutput(job: JobRecord): string {
   return outputPath;
 }
 
+interface KnownJobFile {
+  id: string;
+  name: string;
+  path: string;
+  size: number;
+}
+
+function isPathInside(candidate: string, parent: string): boolean {
+  const relative = path.relative(parent, candidate);
+  return relative !== ""
+    && relative !== ".."
+    && !relative.startsWith(`..${path.sep}`)
+    && !path.isAbsolute(relative);
+}
+
+async function getKnownJobFiles(job: JobRecord, store: JobStore): Promise<KnownJobFile[]> {
+  if (!job.outputDirectory) {
+    throw new Error("Job output folder is not available yet.");
+  }
+  const knownOutput = ensureKnownJobOutput(job);
+  let outputDirectory: string;
+  try {
+    outputDirectory = await ensureOutputInsideCanonicalProject(job, knownOutput);
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") {
+      return [];
+    }
+    throw error;
+  }
+  const groupedDownload = job.settings.destination.mode === "download" && job.reportGroupId;
+  const sourceJobs = groupedDownload
+    ? store.listJobs()
+      .filter((candidate) =>
+        candidate.reportGroupId === job.reportGroupId
+        && candidate.settings.destination.mode === "download"
+      )
+      .sort((left, right) => left.createdAt - right.createdAt)
+    : [job];
+  const latestItems = new Map<string, { owner: JobRecord; item: JobRecord["items"][number] }>();
+  for (const owner of sourceJobs) {
+    for (const item of owner.items) {
+      latestItems.set(item.id, { owner, item });
+    }
+  }
+  const filesByName = new Map<string, KnownJobFile>();
+  for (const { owner, item } of latestItems.values()) {
+    if (item.status !== "done" || !item.outputPath) {
+      continue;
+    }
+    const itemPath = path.resolve(item.outputPath);
+    const name = path.basename(itemPath);
+    if (
+      name === "." || name === ".."
+      || name.includes("/") || name.includes("\\")
+      || !owner.outputDirectory
+      || path.dirname(itemPath) !== path.resolve(owner.outputDirectory)
+      || path.resolve(owner.outputDirectory) !== path.resolve(job.outputDirectory)
+    ) {
+      continue;
+    }
+    try {
+      const metadata = await lstat(itemPath);
+      if (!metadata.isFile()) {
+        continue;
+      }
+      const canonicalFile = await realpath(itemPath);
+      if (
+        path.dirname(canonicalFile) !== outputDirectory
+        || !isPathInside(canonicalFile, outputDirectory)
+      ) {
+        continue;
+      }
+      filesByName.set(name, {
+        id: item.id,
+        name,
+        path: canonicalFile,
+        size: metadata.size
+      });
+    } catch (error) {
+      if (
+        typeof error === "object"
+        && error !== null
+        && "code" in error
+        && error.code === "ENOENT"
+      ) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  return [...filesByName.values()];
+}
+
+async function removeKnownJobFiles(job: JobRecord, store: JobStore): Promise<number> {
+  if (!job.outputDirectory) {
+    return 0;
+  }
+  const files = await getKnownJobFiles(job, store);
+  await Promise.all(files.map((file) => unlink(file.path)));
+  if (job.reportPath && (!job.reportGroupId || job.reportGroupFinal)) {
+    const reportPath = path.resolve(job.reportPath);
+    if (path.dirname(reportPath) !== path.resolve(job.outputDirectory)) {
+      throw new Error("Job report path is outside the output folder.");
+    }
+    try {
+      const metadata = await lstat(reportPath);
+      if (metadata.isFile()) {
+        await unlink(reportPath);
+      }
+    } catch (error) {
+      if (
+        typeof error !== "object"
+        || error === null
+        || !("code" in error)
+        || error.code !== "ENOENT"
+      ) {
+        throw error;
+      }
+    }
+  }
+  if (job.settings.destination.mode === "download") {
+    const canonicalRoot = await realpath(DOWNLOAD_OUTPUT_ROOT).catch(() => "");
+    const canonicalOutput = await realpath(job.outputDirectory).catch(() => "");
+    if (canonicalRoot && canonicalOutput && isPathInside(canonicalOutput, canonicalRoot)) {
+      await rmdir(canonicalOutput).catch((error: unknown) => {
+        if (!isRecord(error) || (error.code !== "ENOENT" && error.code !== "ENOTEMPTY")) {
+          throw error;
+        }
+      });
+    }
+  }
+  const affectedJobs = job.reportGroupId && job.settings.destination.mode === "download"
+    ? store.listJobs().filter((candidate) => candidate.reportGroupId === job.reportGroupId)
+    : [job];
+  for (const affectedJob of affectedJobs) {
+    for (const item of affectedJob.items) {
+      item.outputPath = undefined;
+      item.outputBytes = undefined;
+    }
+  }
+  return files.length;
+}
+
 export function createApp(options: AppOptions = {}) {
   const app = express();
   const store = options.store ?? new JobStore();
   const openFolder = options.openDirectory ?? openDirectory;
   const upload = createUploadMiddleware();
+  scheduleJobCleanup(
+    store,
+    options.jobTtlMs ?? JOB_TTL_MS,
+    options.cleanupIntervalMs ?? 60 * 1000
+  );
+  registerExitCleanup();
   let activeJobs = 0;
   const reserveJobSlot = (
     request: Request,
@@ -381,24 +645,81 @@ export function createApp(options: AppOptions = {}) {
         sendError(response, 400, "Request body must be an object.");
         return;
       }
-      if (typeof body.projectFolder !== "string" || !body.projectFolder.trim()) {
-        sendError(response, 400, "projectFolder is required.");
-        return;
-      }
-      if (typeof body.outputFolderName !== "string" || !body.outputFolderName.trim()) {
-        sendError(response, 400, "outputFolderName is required.");
-        return;
+      const settings = body.settings === undefined ? undefined : parseSettings(body.settings);
+      const rawDestination = body.destination
+        ?? settings?.destination;
+      let destination: Destination;
+      if (rawDestination !== undefined) {
+        destination = DestinationSchema.parse(rawDestination);
+      } else {
+        const behavior = body.existingFolderBehavior ?? "merge";
+        if (behavior !== "overwrite" && behavior !== "merge" && behavior !== "new") {
+          throw new Error("existingFolderBehavior must be overwrite, merge, or new.");
+        }
+        destination = {
+          mode: "subfolder",
+          existing: behavior === "new" ? "newNumbered" : behavior
+        };
       }
 
-      const projectFolder = await assertWritableDirectory(body.projectFolder);
-      const folderName = sanitizeFolderName(body.outputFolderName);
-      const behavior = body.existingFolderBehavior ?? "merge";
-      if (behavior !== "overwrite" && behavior !== "merge" && behavior !== "new") {
-        sendError(response, 400, "existingFolderBehavior must be overwrite, merge, or new.");
+      if (destination.mode === "download") {
+        response.json({
+          outputPath: null,
+          folderName: null,
+          empty: true,
+          isEmpty: true,
+          warning: "Output will be staged in a temporary job folder and downloaded as a ZIP."
+        });
         return;
       }
-      const outputPath = await resolveOutputDir(projectFolder, folderName, behavior);
-      response.json({ outputPath, folderName });
+      const requestedProjectFolder = destination.projectFolder ?? body.projectFolder;
+      if (typeof requestedProjectFolder !== "string" || !requestedProjectFolder.trim()) {
+        throw new Error("projectFolder is required.");
+      }
+      if (destination.mode === "direct") {
+        const safeDirectory = await assertSafeDirectDirectory(requestedProjectFolder);
+        await assertWritableDirectory(safeDirectory);
+        const empty = (await readdir(safeDirectory)).length === 0;
+        const warning = empty
+          ? null
+          : destination.existing === "overwrite"
+            ? "Existing files are kept; output files with matching names will be overwritten."
+            : destination.existing === "skip"
+              ? "Existing files are kept; output files with matching names will be skipped."
+              : "Existing files are kept; output name conflicts will be renamed.";
+        response.json({
+          outputPath: safeDirectory,
+          folderName: path.basename(safeDirectory),
+          empty,
+          isEmpty: empty,
+          warning
+        });
+        return;
+      }
+      const projectFolder = await assertWritableDirectory(requestedProjectFolder);
+      const requestedFolderName = destination.outputFolderName ?? body.outputFolderName;
+      if (typeof requestedFolderName !== "string" || !requestedFolderName.trim()) {
+        throw new Error("outputFolderName is required.");
+      }
+      const folderName = sanitizeFolderName(requestedFolderName);
+      const outputPath = await resolveOutputDir(
+        projectFolder,
+        folderName,
+        destination.existing === "newNumbered" ? "new" : destination.existing
+      );
+      const empty = (await readdir(outputPath).catch(() => [])).length === 0;
+      const warning = empty
+        ? null
+        : destination.existing === "overwrite"
+          ? "Existing files are kept; output files with matching names will be overwritten."
+          : "Existing files are kept; output name conflicts will be renamed.";
+      response.json({
+        outputPath,
+        folderName,
+        empty,
+        isEmpty: empty,
+        warning
+      });
     } catch (error) {
       sendError(response, 400, error instanceof Error ? error.message : "Invalid paths.");
     }
@@ -424,8 +745,12 @@ export function createApp(options: AppOptions = {}) {
         return;
       }
       const common = validateCommonFields(body);
-      await assertWritableDirectory(common.projectFolder);
-      sanitizeFolderName(common.outputFolderName);
+      await DOWNLOAD_ROOT_STARTUP_CLEANUP;
+      const projectFolder = common.settings.destination.mode === "download"
+        ? DOWNLOAD_OUTPUT_ROOT
+        : common.settings.destination.mode === "direct"
+          ? await assertWritableDirectory(await assertSafeDirectDirectory(common.projectFolder))
+          : await assertWritableDirectory(common.projectFolder);
 
       let items: JobSource[];
       let itemIds: string[];
@@ -451,22 +776,61 @@ export function createApp(options: AppOptions = {}) {
           }
           reportGroupFinal = body.reportGroupFinal === "true";
         }
+        if (reportGroupId && common.settings.destination.mode === "download") {
+          const previousItems = store.listJobs()
+            .filter((candidate) =>
+              candidate.reportGroupId === reportGroupId
+              && candidate.settings.destination.mode === "download"
+            )
+            .flatMap((candidate) => candidate.items);
+          const duplicateId = itemIds.find((id) =>
+            previousItems.some((item) =>
+              item.id === id
+              && item.status !== "failed"
+              && item.status !== "skipped"
+            )
+          );
+          if (duplicateId) {
+            throw new Error(`Item ID "${duplicateId}" is already present in this download group.`);
+          }
+        }
       } else {
         items = getUrls(body.urls).map((url) => ({ type: "url", url }));
         itemIds = items.map((_item, index) => String(index + 1));
       }
 
-      const outputPath = await resolveOutputDir(
-        common.projectFolder,
-        common.outputFolderName,
-        common.settings.existingFolderBehavior
-      );
+      const outputPath = common.settings.destination.mode === "subfolder"
+        ? await resolveOutputDir(
+          projectFolder,
+          common.outputFolderName,
+          common.settings.destination.existing === "newNumbered"
+            ? "new"
+            : common.settings.destination.existing
+        )
+        : projectFolder;
+      const outputFolderName = common.settings.destination.mode === "subfolder"
+        ? path.basename(outputPath)
+        : common.settings.destination.mode === "direct"
+          ? path.basename(projectFolder)
+          : common.outputFolderName;
+      const settings = common.settings.destination.mode === "download"
+        ? common.settings
+        : {
+          ...common.settings,
+          destination: {
+            ...common.settings.destination,
+            projectFolder,
+            ...(common.settings.destination.mode === "subfolder"
+              ? { outputFolderName: common.outputFolderName }
+              : {})
+          }
+        };
       const job = store.createJob({
         ...(reportGroupId ? { reportGroupId } : {}),
         ...(reportGroupFinal ? { reportGroupFinal: true } : {}),
-        settings: common.settings,
-        projectFolder: common.projectFolder,
-        outputFolderName: path.basename(outputPath),
+        settings,
+        projectFolder,
+        outputFolderName,
         items: items.map((source, index) => ({
           id: itemIds[index]!,
           source
@@ -484,6 +848,7 @@ export function createApp(options: AppOptions = {}) {
           const message = error instanceof Error ? error.message : String(error);
           job.status = "failed";
           job.error = message;
+          job.finishedAt = Date.now();
           job.events.emit("event", {
             type: "error",
             error: message
@@ -520,7 +885,12 @@ export function createApp(options: AppOptions = {}) {
     response.write(`: connected\n\n`);
 
     const send = (event: unknown) => {
-      response.write(`data: ${JSON.stringify(event)}\n\n`);
+      let publicEvent = event;
+      if (job.settings.destination.mode === "download" && isRecord(event)) {
+        const { outputPath: _ignored, ...withoutOutputPath } = event;
+        publicEvent = withoutOutputPath;
+      }
+      response.write(`data: ${JSON.stringify(publicEvent)}\n\n`);
     };
     for (const item of job.items) {
       send({
@@ -529,7 +899,9 @@ export function createApp(options: AppOptions = {}) {
         status: item.status,
         ...(item.inputBytes === undefined ? {} : { inputBytes: item.inputBytes }),
         ...(item.outputBytes === undefined ? {} : { outputBytes: item.outputBytes }),
-        ...(item.outputPath === undefined ? {} : { outputPath: item.outputPath }),
+        ...(item.outputPath === undefined || job.settings.destination.mode === "download"
+          ? {}
+          : { outputPath: item.outputPath }),
         ...(item.error === undefined ? {} : { error: item.error })
       });
     }
@@ -595,6 +967,7 @@ export function createApp(options: AppOptions = {}) {
           const message = error instanceof Error ? error.message : String(error);
           job.status = "failed";
           job.error = message;
+          job.finishedAt = Date.now();
           job.events.emit("event", {
             type: "error",
             error: message
@@ -611,6 +984,122 @@ export function createApp(options: AppOptions = {}) {
     }
   });
 
+  app.get("/api/jobs/:id/files", async (request, response) => {
+    try {
+      const job = store.getJob(request.params.id!);
+      const files = await getKnownJobFiles(job, store);
+      response.json({
+        files: files.map(({ id, name, size }) => ({ id, name, size }))
+      });
+    } catch (error) {
+      sendError(response, 404, error instanceof Error ? error.message : "Job files are unavailable.");
+    }
+  });
+
+  app.get("/api/jobs/:id/files/:fileName", async (request, response) => {
+    try {
+      const job = store.getJob(request.params.id!);
+      const requestedName = request.params.fileName;
+      if (
+        typeof requestedName !== "string"
+        || !requestedName
+        || requestedName !== path.basename(requestedName)
+        || requestedName.includes("\\")
+      ) {
+        sendError(response, 400, "A final output filename is required.");
+        return;
+      }
+      const file = (await getKnownJobFiles(job, store))
+        .find((candidate) => candidate.name === requestedName);
+      if (!file) {
+        sendError(response, 404, "File is not an output of this job.");
+        return;
+      }
+      response.attachment(file.name);
+      response.type("application/octet-stream");
+      const fileStream = createReadStream(file.path);
+      fileStream.once("error", (error) => {
+        if (!response.headersSent) {
+          sendError(response, 404, "Output file is unavailable.");
+        } else {
+          response.destroy(error);
+        }
+      });
+      fileStream.pipe(response);
+    } catch (error) {
+      sendError(response, 404, error instanceof Error ? error.message : "Job files are unavailable.");
+    }
+  });
+
+  const streamJobArchive = async (request: Request, response: Response): Promise<void> => {
+    try {
+      const jobId = request.params.id;
+      if (typeof jobId !== "string") {
+        sendError(response, 400, "Job ID is invalid.");
+        return;
+      }
+      const job = store.getJob(jobId);
+      const files = await getKnownJobFiles(job, store);
+      response.status(200);
+      response.set({
+        "Content-Type": "application/zip",
+        "Content-Disposition": `attachment; filename="image-optimizer-${job.id}.zip"`
+      });
+      const archive = new ZipArchive({ zlib: { level: 9 } });
+      archive.on("error", (error: Error) => response.destroy(error));
+      archive.pipe(response);
+      for (const file of files) {
+        archive.file(file.path, { name: file.name });
+      }
+      await archive.finalize();
+    } catch (error) {
+      if (!response.headersSent) {
+        sendError(response, 404, error instanceof Error ? error.message : "Job files are unavailable.");
+      } else {
+        response.destroy(error instanceof Error ? error : new Error(String(error)));
+      }
+    }
+  };
+  app.get("/api/jobs/:id/zip", streamJobArchive);
+  app.get("/api/jobs/:id/archive", streamJobArchive);
+
+  app.delete("/api/jobs/:id/files", async (request, response) => {
+    try {
+      const job = store.getJob(request.params.id!);
+      const relatedJobs = job.reportGroupId && job.settings.destination.mode === "download"
+        ? store.listJobs().filter((candidate) => candidate.reportGroupId === job.reportGroupId)
+        : [job];
+      if (relatedJobs.some((candidate) => candidate.status === "running")) {
+        sendError(response, 409, "Cannot delete files while the job is running.");
+        return;
+      }
+      const deleted = await removeKnownJobFiles(job, store);
+      response.json({ deleted });
+    } catch (error) {
+      sendError(response, 400, error instanceof Error ? error.message : "Unable to delete job files.");
+    }
+  });
+
+  app.delete("/api/jobs/:id", async (request, response) => {
+    try {
+      const job = store.getJob(request.params.id!);
+      const relatedJobs = job.reportGroupId && job.settings.destination.mode === "download"
+        ? store.listJobs().filter((candidate) => candidate.reportGroupId === job.reportGroupId)
+        : [job];
+      if (relatedJobs.some((candidate) => candidate.status === "running")) {
+        sendError(response, 409, "Cannot delete a running job.");
+        return;
+      }
+      await removeKnownJobFiles(job, store);
+      for (const relatedJob of relatedJobs) {
+        store.deleteJob(relatedJob.id);
+      }
+      response.json({ ok: true });
+    } catch (error) {
+      sendError(response, 400, error instanceof Error ? error.message : "Unable to delete job.");
+    }
+  });
+
   app.post("/api/open-folder", async (request, response) => {
     try {
       const body: unknown = request.body;
@@ -619,6 +1108,10 @@ export function createApp(options: AppOptions = {}) {
         return;
       }
       const job = store.getJob(body.jobId);
+      if (job.settings.destination.mode === "download") {
+        sendError(response, 400, "Download destinations do not have an output folder to open.");
+        return;
+      }
       const directory = ensureKnownJobOutput(job);
       const canonicalDirectory = await ensureOutputInsideCanonicalProject(job, directory);
       const metadata = await stat(canonicalDirectory);
